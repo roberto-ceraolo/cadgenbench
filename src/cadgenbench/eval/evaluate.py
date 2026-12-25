@@ -67,6 +67,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import tempfile
 from pathlib import Path
 
 from cadgenbench.common.artifacts import (
@@ -82,6 +83,10 @@ from cadgenbench.eval.edit_baseline import (
     read_edit_baseline,
     renormalize_shape,
 )
+from cadgenbench.eval.edit_match import edit_match
+from cadgenbench.eval.faces import FacedPart
+from cadgenbench.eval.feature_match import feature_match
+from cadgenbench.eval.interface_deviation import interface_deviation
 
 # Per-axis weights applied to ``cad_score`` for generation fixtures.
 # Topology is toned down (it is comparatively easy to score well here, so
@@ -292,12 +297,37 @@ def evaluate_result(
             gt_artifacts=gt_artifacts,
         )
 
+    # --- Unweighted diagnostics --------------------------------------------
+    # Computed on the merged BREP faces. They never move ``cad_score``, so a
+    # failure is recorded in ``metric_errors`` instead of failing the sample.
+    feature_metrics: dict = {}
+    diagnostic_errors: dict[str, str] = {}
+    with phase("features", tag=name):
+        try:
+            candidate_part, gt_part = FacedPart(aligned_step), FacedPart(gt_step)
+            feature_metrics = feature_match(candidate_part, gt_part).to_dict()
+        except Exception as exc:
+            logger.error("Feature match failed for %s", name, exc_info=True)
+            diagnostic_errors["feature_match"] = f"{type(exc).__name__}: {exc}"
+        else:
+            try:
+                for sv in discover_sub_volumes(gt_dir):
+                    context = interface_metrics["contexts"][str(sv.context_id)]
+                    context.setdefault("deviation", {})[sv.name] = interface_deviation(
+                        FacedPart(sv.path), candidate_part, gt_part,
+                    ).to_dict()
+            except Exception as exc:
+                logger.error("Interface deviation failed for %s", name, exc_info=True)
+                diagnostic_errors["interface_deviation"] = f"{type(exc).__name__}: {exc}"
+
     data["status"] = STATUS_VALID
     data["validation"] = validation_dict
     data["gt_metrics"] = scores
     data["shape_diagnostics"] = comparison.diagnostics
-    if comparison.metric_errors:
-        data["metric_errors"] = comparison.metric_errors
+    if comparison.metric_errors or diagnostic_errors:
+        data["metric_errors"] = {**comparison.metric_errors, **diagnostic_errors}
+    if feature_metrics:
+        data["feature_metrics"] = feature_metrics
     data["alignment"] = {"rmse": round(rmse, 4)}
     if interface_metrics:
         data["interface_metrics"] = interface_metrics
@@ -352,6 +382,14 @@ def evaluate_result(
             shape_score=shape_renorm,
             weights=EDITING_AXIS_WEIGHTS,
         )
+        try:
+            with phase("edit_match", tag=name):
+                data["edit_metrics"]["local"] = _edit_match_dict(
+                    name, aligned_step, gt_step, gt_artifacts=gt_artifacts,
+                )
+        except Exception as exc:
+            logger.error("Edit match failed for %s", name, exc_info=True)
+            data.setdefault("metric_errors", {})["edit_match"] = f"{type(exc).__name__}: {exc}"
         # Editing fixtures get the ghost/diff turntable alongside the
         # candidate's own renders so the (often tiny or internal) edit is
         # visible in the gallery.
@@ -628,6 +666,27 @@ def _editing_input_mesh(fixture_name: str, deflection_mm: float):
             f"editing fixture {fixture_name!r} has no input.step at {input_step}",
         )
     return StepArtifacts(input_step, deflection_override=deflection_mm).mesh()
+
+
+def _edit_match_dict(
+    fixture_name: str, aligned_step: Path, gt_step: Path, *, gt_artifacts: StepArtifacts,
+) -> dict:
+    """Edit match of the aligned candidate, with the input aligned the same way."""
+    from cadgenbench.common.paths import data_inputs_dir  # noqa: PLC0415
+    from cadgenbench.eval.alignment import (  # noqa: PLC0415
+        align_cached_mesh,
+        export_aligned_shape,
+    )
+
+    input_artifacts = StepArtifacts(data_inputs_dir() / fixture_name / "input.step")
+    pose = align_cached_mesh(input_artifacts, gt_artifacts)
+    with tempfile.TemporaryDirectory() as tmp:
+        aligned_input = Path(tmp) / "input_aligned.step"
+        export_aligned_shape(
+            input_artifacts.wrapped, pose.rotation, pose.translation, aligned_input,
+        )
+        original = FacedPart(aligned_input)
+    return edit_match(FacedPart(aligned_step), original, FacedPart(gt_step)).to_dict()
 
 
 def _ensure_edit_diff_renders(

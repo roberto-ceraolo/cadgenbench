@@ -91,6 +91,9 @@ The three score components are orthogonal by construction. Each catches a class 
 
 Validity is a gate, not a term.
 
+Three unweighted diagnostics (feature match, interface deviation in mm, edit
+match) are reported alongside; see [diagnostics](./metrics/diagnostics.md).
+
 ---
 
 ## The four metrics at a glance
