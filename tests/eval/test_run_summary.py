@@ -110,3 +110,19 @@ def test_empty_run_dir(tmp_path: Path) -> None:
     assert summary["n_samples"] == 0
     assert summary["aggregate_score"] == 0.0
     assert summary["validity_rate"] == 0.0
+
+
+def test_omitted_expected_samples_score_zero(tmp_path: Path) -> None:
+    """Leaving a sample out must cost exactly what a missing candidate costs."""
+    run_dir = tmp_path / "run"
+    inputs_dir = tmp_path / "inputs"
+    _make_fixture_dir(run_dir, "a", status="valid", cad_score=0.9)
+    for n in ("a", "b", "c"):
+        _make_description(inputs_dir, n, task_type="editing" if n == "c" else "generation")
+
+    write_run_summary(run_dir, data_inputs_dir=inputs_dir, expected_samples=["a", "b", "c"])
+    summary = json.loads((run_dir / "run_summary.json").read_text())
+
+    assert summary["aggregate_score"] == 0.3
+    assert summary["n_missing"] == 2
+    assert summary["score_by_task_type"] == {"generation": 0.45, "editing": 0.0}

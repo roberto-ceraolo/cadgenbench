@@ -146,6 +146,13 @@ def add_subparser(subparsers: argparse._SubParsersAction) -> None:
             "fully sequential."
         ),
     )
+    p.add_argument(
+        "--partial", action="store_true",
+        help=(
+            "Average only over the samples present in the run. By default every "
+            "ground-truth sample counts, and an absent one scores 0."
+        ),
+    )
     p.set_defaults(handler=run)
 
 
@@ -171,6 +178,7 @@ def run(args: argparse.Namespace) -> int:
             continue
         total_failures += _process_run(
             run_dir, data_gt_dir, force=args.force, workers=workers,
+            partial=args.partial,
         )
 
     return 0 if total_failures == 0 else 1
@@ -243,6 +251,7 @@ def _format_interface_metrics(result_json: Path) -> str:
 
 def _process_run(
     run_dir: Path, data_gt_dir: Path, *, force: bool, workers: int = 1,
+    partial: bool = False,
 ) -> int:
     """Re-evaluate every fixture under *run_dir* and write the run summary.
 
@@ -254,6 +263,9 @@ def _process_run(
     """
     from cadgenbench.eval.run_summary import write_run_summary  # noqa: PLC0415
 
+    expected = [] if partial else sorted(
+        p.parent.name for p in data_gt_dir.glob("*/ground_truth.step")
+    )
     fixtures = sorted(d for d in run_dir.iterdir() if d.is_dir())
     if not fixtures:
         print(f"No fixture directories under {run_dir}", file=sys.stderr)
@@ -279,7 +291,7 @@ def _process_run(
 
     if not work:
         try:
-            summary_path = write_run_summary(run_dir)
+            summary_path = write_run_summary(run_dir, expected_samples=expected)
             print(f"  Wrote {summary_path.name}")
         except Exception as exc:  # noqa: BLE001
             print(f"  run_summary FAILED ({exc})", file=sys.stderr)
@@ -316,7 +328,7 @@ def _process_run(
         print(f"  {name}: {', '.join(parts)}")
 
     try:
-        summary_path = write_run_summary(run_dir)
+        summary_path = write_run_summary(run_dir, expected_samples=expected)
         print(f"  Wrote {summary_path.name}")
     except Exception as exc:
         failures += 1

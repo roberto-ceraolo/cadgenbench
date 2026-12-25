@@ -62,6 +62,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +80,7 @@ def write_run_summary(
     run_dir: Path,
     *,
     data_inputs_dir: Path | None = None,
+    expected_samples: Iterable[str] = (),
 ) -> Path:
     """Walk *run_dir*, aggregate every per-fixture ``result.json``, and
     persist ``run_summary.json`` at the run-dir root.
@@ -88,6 +90,9 @@ def write_run_summary(
         data_inputs_dir: Override for ``data/inputs/`` lookups (handy in
             tests). Defaults to
             :func:`cadgenbench.common.paths.data_inputs_dir`.
+        expected_samples: Sample names that must count. Any without a
+            ``result.json`` is recorded as missing with score 0, so leaving
+            a sample out can never raise the aggregate.
 
     Returns:
         The path to the written ``run_summary.json``.
@@ -97,13 +102,15 @@ def write_run_summary(
         from cadgenbench.common.paths import data_inputs_dir as _data_inputs_dir
         data_inputs_dir = _data_inputs_dir()
 
-    summary = _build_run_summary(run_dir, data_inputs_dir)
+    summary = _build_run_summary(run_dir, data_inputs_dir, expected_samples)
     out = run_dir / RUN_SUMMARY_NAME
     out.write_text(json.dumps(summary, indent=2))
     return out
 
 
-def _build_run_summary(run_dir: Path, data_inputs_dir: Path) -> dict[str, Any]:
+def _build_run_summary(
+    run_dir: Path, data_inputs_dir: Path, expected_samples: Iterable[str] = (),
+) -> dict[str, Any]:
     """Read every fixture result.json under *run_dir* and assemble the
     aggregate summary dict. Pure function; no IO besides reads."""
 
@@ -117,17 +124,21 @@ def _build_run_summary(run_dir: Path, data_inputs_dir: Path) -> dict[str, Any]:
         "n_valid": 0, "n_invalid": 0, "n_missing": 0,
     })
 
-    for fixture_dir in sorted(p for p in run_dir.iterdir() if p.is_dir()):
-        result_json = fixture_dir / "result.json"
-        if not result_json.exists():
-            continue
-        try:
-            result = json.loads(result_json.read_text())
-        except Exception:
-            logger.warning("Skipping unreadable %s", result_json, exc_info=True)
-            continue
+    expected = set(expected_samples)
+    present = {p.name for p in run_dir.iterdir() if p.is_dir()}
+    for name in sorted(present | expected):
+        result_json = run_dir / name / "result.json"
+        result = None
+        if result_json.exists():
+            try:
+                result = json.loads(result_json.read_text())
+            except Exception:
+                logger.warning("Unreadable %s", result_json, exc_info=True)
+        if result is None:
+            if name not in expected:
+                continue
+            result = {"status": STATUS_MISSING, "cad_score": 0.0}
 
-        name = fixture_dir.name
         status = result.get("status") or STATUS_MISSING
         # Invalid + missing both contribute zero (leaderboard convention).
         cad_score = float(result.get("cad_score") or 0.0)

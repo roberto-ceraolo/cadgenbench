@@ -104,6 +104,10 @@ Aggregates every per-sample `result.json`, reading `task_type` from
 }
 ```
 
+Every ground-truth sample counts: one with no directory in the run scores 0
+like any other missing candidate. Pass `--partial` to average only over the
+samples present while iterating locally.
+
 `aggregate_score` is the run's headline CAD Score; see
 [`docs/metrics.md`](../metrics.md) for how it is composed. `validity_rate`
 reports how many samples cleared the validity gate, and `score_by_task_type`
