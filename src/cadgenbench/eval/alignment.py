@@ -48,6 +48,11 @@ _OPEN3D_ICP_VOXEL_DIVISOR = 150.0
 _TIE_F1_TOLERANCE = 0.005
 _TIE_CHAMFER_FRACTION = 0.005
 
+# Tied poses closer than this are the same fit at different ICP convergence, not
+# distinct symmetric placements. The least-rotation rule must not choose between
+# them: it would favour an unrefined PCA pose that happens to rotate a hair less.
+_SAME_FIT_ROTATION_DEG = 5.0
+
 
 @dataclass(frozen=True)
 class AlignmentResult:
@@ -238,7 +243,8 @@ def _refine_alignment_candidates(
     Selection narrows by surface F1, then by capped Chamfer (geometry), each
     within a tie tolerance; among the poses that remain genuinely tied — the
     near-symmetric cases — the smallest rotation wins. This keeps the pose
-    deterministic and stable across point-sampling seeds.
+    deterministic and stable across point-sampling seeds. That rule picks the
+    symmetric placement only; within it, the lowest-Chamfer pose is returned.
     """
     if not candidates:
         raise ValueError("alignment requires at least one initial candidate")
@@ -260,7 +266,12 @@ def _refine_alignment_candidates(
     min_chamfer = min(s[1] for s in f1_ties)
     geom_ties = [s for s in f1_ties if s[1] <= min_chamfer + _TIE_CHAMFER_FRACTION * diag]
     geom_ties.sort(key=lambda s: (s[2], s[1]))  # least rotation, then Chamfer
-    _f1, _chamfer, _angle, R_best, t_best = geom_ties[0]
+    R_canonical = geom_ties[0][3]
+    same_fit = [
+        s for s in geom_ties
+        if np.degrees(_rotation_angle(s[3] @ R_canonical.T)) <= _SAME_FIT_ROTATION_DEG
+    ]
+    _f1, _chamfer, _angle, R_best, t_best = min(same_fit, key=lambda s: s[1])
     _, point_rmse = _point_distance_rmse(source, target, R_best, t_best)
     return R_best, t_best, point_rmse
 
