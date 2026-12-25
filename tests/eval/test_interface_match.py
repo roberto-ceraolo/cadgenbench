@@ -194,8 +194,9 @@ class TestIoUDiscrimination:
 class TestPoseSearch:
     """Properties the bounded deterministic pose search must hold.
 
-    1. Pose-search IoU >= GT-pose IoU per sub-volume (the zero pose is
-       always sampled, so ``max`` over samples can't go below it).
+    1. The worst feature after the search >= the worst at the GT pose (the
+       zero pose is always sampled). A single feature may get worse: all
+       features share one pose.
     2. Multiprocessing path matches the single-process path bit-for-bit
        because the pose set is deterministic and generated on the main process.
     3. Regression: obvious missing-feature cases (no hole / missing hole)
@@ -219,12 +220,8 @@ class TestPoseSearch:
             candidate, svs, gt_step,
             n_samples=8,
         )
-        for sv in svs:
-            gt_pose = iou_at_pose(candidate, sv, gt_step)
-            assert searched[sv.name] >= gt_pose - 1e-6, (
-                f"{sv.name}: pose search dropped below zero-pose IoU "
-                f"({searched[sv.name]:.4f} < {gt_pose:.4f})"
-            )
+        at_gt = min(iou_at_pose(candidate, sv, gt_step) for sv in svs)
+        assert min(searched.values()) >= at_gt - 1e-6
 
     @pytest.mark.skipif(
         not _multiprocessing_available(),

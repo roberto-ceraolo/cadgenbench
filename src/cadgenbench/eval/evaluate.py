@@ -96,6 +96,7 @@ from cadgenbench.eval.interface_match import (
     InterfaceMatchArtifacts,
     SubVolume,
     best_iou_in_context,
+    context_score,
     discover_sub_volumes,
 )
 from cadgenbench.eval.shape_similarity import compare_step_files
@@ -744,7 +745,9 @@ def _interface_metrics_dict(
     """Return interface-match metrics for one aligned candidate.
 
     Returns an empty dict when the fixture has no
-    ``jig_<context_id>__<index>__<fit_type>.step`` files.
+    ``jig_<context_id>__<index>__<fit_type>.step`` files. ``score`` is ramped
+    (see :func:`cadgenbench.eval.interface_match.context_score`); the
+    ``sub_volumes`` entries stay raw IoU for diagnosis.
     """
     sub_volumes = discover_sub_volumes(fixture_dir)
     if not sub_volumes:
@@ -773,7 +776,7 @@ def _interface_metrics_dict(
             candidate_artifacts=candidate_artifacts,
             interface_artifacts=interface_artifacts,
         )
-        ctx_score = min(per_sv.values())
+        ctx_score = context_score(per_sv)
         context_scores.append(ctx_score)
         contexts[str(context_id)] = {
             "score": round(ctx_score, 4),

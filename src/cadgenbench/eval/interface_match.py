@@ -26,7 +26,7 @@ Public API (in evaluation order):
                                   GT pose (no search).
 - :func:`best_iou_in_context`   : deterministic bounded pose search
                                   per ``context_id``; returns
-                                  ``{sv.name: max IoU}``.
+                                  ``{sv.name: IoU}``.
 - :func:`interface_score_iou`   : pose-searched IoU per sub-volume
                                   across the whole fixture.
 - :func:`interface_score`       : single-number aggregated score.
@@ -37,6 +37,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from cadgenbench.common.artifacts import StepArtifacts
 
@@ -163,16 +164,21 @@ _ZERO_POSE: tuple[float, float, float, float, float, float] = (
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 )
 
-# Bounded-search budget: ±1% of the GT bounding-box diagonal per
-# translation axis, ±1° per rotation axis. The translation window is
-# proportional to part scale (small parts get a tight window in mm,
-# large parts a looser one) so the budget tracks the residual
-# misalignment ICP leaves behind, which itself scales with the diagonal.
+# Bounded-search budget: ±0.2% of the GT bounding-box diagonal per
+# translation axis, ±0.1° per rotation axis. The search exists only to absorb
+# the residual that whole-part alignment leaves behind, measured at under
+# 0.04% of the diagonal on correct parts in arbitrary poses. Anything wider
+# forgives real position errors: 1% is 2.3 mm on a 200 x 120 mm plate.
 # Callers that need an absolute window in mm can pass an explicit
 # ``max_translation_mm`` and bypass the per-fixture derivation.
-TRANSLATION_FRACTION_OF_BBOX = 0.01
-DEFAULT_MAX_ROTATION_DEG = 1.0
+TRANSLATION_FRACTION_OF_BBOX = 0.002
+DEFAULT_MAX_ROTATION_DEG = 0.1
 DEFAULT_N_SAMPLES = 32
+
+# Compass-search refinement after sampling: the step starts at half the window
+# and halves this many times. Without it the score depends on where the samples
+# happen to land, and a larger error can outscore a smaller one.
+_REFINE_LEVELS = 5
 
 # Inflated-AABB margin around R: floor + fraction-of-longest-extent.
 _INFLATED_MARGIN_FLOOR_MM = 2.0
@@ -541,10 +547,11 @@ def best_iou_in_context(
     """Deterministic bounded pose search for one rigid mating context.
 
     Samples *n_samples* poses (the first is always the zero pose, so the
-    result is at least the GT-pose IoU). For each pose, all *sub_volumes*
-    are transformed rigidly together and the IoU is evaluated against
-    *part_step*. Returns ``{sv.name: max IoU}`` with each IoU saturated
-    to 1.0 above :data:`SATURATION_THRESHOLD`.
+    worst feature is at least as good as at the GT pose), then refines the
+    best one. All *sub_volumes* share one pose, the one that maximises the
+    worst feature: features that each fit under a different pose do not mate.
+    Returns ``{sv.name: IoU at that pose}`` with each IoU saturated to 1.0
+    above :data:`SATURATION_THRESHOLD`.
 
     Args:
         part_step: Candidate STEP file. Assumed globally aligned to the
@@ -592,29 +599,59 @@ def best_iou_in_context(
         for c in caches
     ]
 
-    per_sv = {c.name: 0.0 for c in caches}
-    tasks = [(pose, c) for pose in poses for c in candidate_regions]
-    if workers > 1 and len(tasks) > 1:
+    def evaluate(pose: tuple[float, ...]) -> tuple[float, ...]:
+        return tuple(_iou_with_candidate_region(c, pose) for c in candidate_regions)
+
+    if workers > 1 and len(poses) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
-        max_workers = min(int(workers), len(tasks))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            results = pool.map(
-                lambda item: (
-                    item[1].name,
-                    _iou_with_candidate_region(item[1], item[0]),
-                ),
-                tasks,
-            )
-            for name, iou in results:
-                if iou > per_sv[name]:
-                    per_sv[name] = iou
+        with ThreadPoolExecutor(max_workers=min(int(workers), len(poses))) as pool:
+            results = list(pool.map(evaluate, poses))
     else:
-        for pose, c in tasks:
-            iou = _iou_with_candidate_region(c, pose)
-            if iou > per_sv[c.name]:
-                per_sv[c.name] = iou
-    return per_sv
+        results = [evaluate(pose) for pose in poses]
+
+    best = max(range(len(poses)), key=lambda i: _joint_fit(results[i]))
+    ious = results[best]
+    if n_samples > 1:
+        limits = (max_translation_mm,) * 3 + (max_rotation_deg,) * 3
+        ious = _refine_pose(evaluate, poses[best], ious, limits)
+    return dict(zip((c.name for c in caches), ious, strict=True))
+
+
+def _joint_fit(ious: tuple[float, ...]) -> tuple[float, float]:
+    """Rank a pose by its worst feature, then by the mean to break ties."""
+    return min(ious), sum(ious) / len(ious)
+
+
+def _refine_pose(
+    evaluate: Callable[[tuple[float, ...]], tuple[float, ...]],
+    pose: tuple[float, ...],
+    ious: tuple[float, ...],
+    limits: tuple[float, ...],
+) -> tuple[float, ...]:
+    """Deterministic compass search around *pose*, clamped to ``±limits``."""
+    step = 0.5
+    for _ in range(_REFINE_LEVELS):
+        improved = True
+        while improved and min(ious) < 1.0:
+            improved = False
+            for axis, limit in enumerate(limits):
+                for sign in (1.0, -1.0):
+                    moved = list(pose)
+                    moved[axis] = max(-limit, min(limit, pose[axis] + sign * step * limit))
+                    trial = tuple(moved)
+                    if trial == pose:
+                        continue
+                    got = evaluate(trial)
+                    if _joint_fit(got) > _joint_fit(ious):
+                        pose, ious, improved = trial, got, True
+        step /= 2.0
+    return ious
+
+
+def context_score(ious: dict[str, float]) -> float:
+    """Score one mating context: its worst feature, through the pass/fail ramp."""
+    return min(_iou_to_interface_score(v) for v in ious.values())
 
 
 def interface_score_iou(
@@ -629,7 +666,7 @@ def interface_score_iou(
     """Pose-searched IoU per sub-volume for one candidate against one fixture.
 
     Each ``context_id`` is searched independently via
-    :func:`best_iou_in_context`. Returns ``{SubVolume.name: max IoU}`` for
+    :func:`best_iou_in_context`. Returns ``{SubVolume.name: IoU}`` for
     every sub-volume in *fixture_dir*. Diagnostic output; use
     :func:`interface_score` for a single aggregated number.
     """
@@ -695,7 +732,7 @@ def interface_score(
     For a fixture with a single context this collapses to the
     plain min across its pose-searched (ramped) sub-volumes. For a
     fixture with N independent single-interface contexts this is the
-    mean of the N ramped max-IoUs.
+    mean of the N ramped joint-pose IoUs.
 
     All keyword arguments are forwarded to
     :func:`best_iou_in_context` per context.
@@ -729,8 +766,6 @@ def interface_score(
             candidate_artifacts=candidate_artifacts,
             interface_artifacts=artifacts,
         )
-        per_context.append(
-            min(_iou_to_interface_score(v) for v in per_sv.values()),
-        )
+        per_context.append(context_score(per_sv))
     return sum(per_context) / len(per_context)
 
