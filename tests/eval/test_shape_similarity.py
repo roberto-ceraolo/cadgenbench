@@ -211,3 +211,21 @@ class TestComputeMetrics:
         assert scores["broken"] == 0.0
         assert "broken" in errors
         assert "nope" in errors["broken"]
+
+
+def test_score_does_not_depend_on_how_flat_faces_are_meshed(tmp_path: Path) -> None:
+    """The same part meshed finer used to lose up to 0.047 of F1 at sharp edges."""
+    from build123d import export_step
+
+    from cadgenbench.audit.parts import PARTS
+    from cadgenbench.common.artifacts import StepArtifacts
+    from cadgenbench.eval.shape_similarity import compare_step_files
+
+    step = tmp_path / "flange.step"
+    export_step(next(p for p in PARTS if p.name == "flange").build(), str(step))
+    gt = StepArtifacts(step, is_ground_truth=True)
+    finer = StepArtifacts(step, deflection_override=gt.deflection() * 0.2)
+    scores = compare_step_files(
+        step, step, align=False, candidate_artifacts=finer, gt_artifacts=gt,
+    ).scores
+    assert scores["shape_surface_distance_f1"] > 0.995

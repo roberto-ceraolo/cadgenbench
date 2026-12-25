@@ -127,7 +127,7 @@ def sample_points_and_normals_from_mesh(
     edges points outward.
 
     ``smooth_normals``: when True each point's normal is the barycentric blend
-    of **area-weighted vertex normals** instead of the flat facet normal. Flat
+    of **crease-aware corner normals** (:func:`corner_normals`) instead of the flat facet normal. Flat
     facet normals are discontinuous in the triangulation (two valid meshings of
     a curved surface tilt their facets differently at the same point), so they
     make normal-gated metrics tessellation-sensitive; the smooth normal tracks
@@ -141,23 +141,44 @@ def sample_points_and_normals_from_mesh(
     )
 
 
-def vertex_normals(verts: np.ndarray, tris: np.ndarray) -> np.ndarray:
-    """Area-weighted unit vertex normals for an orientation-consistent mesh.
+# Facets meeting at more than this angle are separated by a real edge. It must
+# exceed the mesher's 0.5 rad (29 deg) angular deflection, so that neighbouring
+# facets of one curved face still blend.
+_CREASE_COS = float(np.cos(np.radians(40.0)))
 
-    Identical estimator to the smooth-normal path of :func:`_area_weighted_sample`
-    (accumulate each triangle's ``cross = 2*area * unit_facet_normal`` onto its
-    vertices, then normalise), so a sample's smooth normal and the interpolated
-    vertex normal at that same surface point agree exactly. ``(V, 3)`` float64.
+
+def corner_normals(verts: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Unit normal at each triangle corner, blended across smooth facets only.
+
+    Each corner averages (area-weighted) the facets around its vertex that lie
+    within the crease angle of its own facet. Curved faces get a normal that
+    tracks the true surface; sharp edges stay sharp. Blending across them would
+    make the normal depend on how the mesher happened to cut the flat faces.
+    Returns ``(T, 3, 3)``: triangle, corner, xyz.
     """
-    v0 = verts[tris[:, 0]]
-    v1 = verts[tris[:, 1]]
-    v2 = verts[tris[:, 2]]
-    cross = np.cross(v1 - v0, v2 - v0)
-    vn = np.zeros((verts.shape[0], 3), dtype=np.float64)
-    np.add.at(vn, tris[:, 0], cross)
-    np.add.at(vn, tris[:, 1], cross)
-    np.add.at(vn, tris[:, 2], cross)
-    return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+    cross = np.cross(
+        verts[tris[:, 1]] - verts[tris[:, 0]], verts[tris[:, 2]] - verts[tris[:, 0]],
+    )
+    unit = cross / np.maximum(np.linalg.norm(cross, axis=1, keepdims=True), 1e-12)
+    corner_vertex = np.asarray(tris).ravel()
+    order = np.argsort(corner_vertex, kind="stable")
+    facet = order // 3
+    counts = np.bincount(corner_vertex, minlength=len(verts))
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    # Pair every corner with every facet around its vertex.
+    valence = counts[corner_vertex[order]]
+    own = np.repeat(np.arange(len(order)), valence)
+    offset = np.arange(len(own)) - np.repeat(np.cumsum(valence) - valence, valence)
+    other = np.repeat(starts[corner_vertex[order]], valence) + offset
+    smooth = np.einsum("ij,ij->i", unit[facet[own]], unit[facet[other]]) >= _CREASE_COS
+    own, other = own[smooth], facet[other[smooth]]
+    summed = np.stack(
+        [np.bincount(own, weights=cross[other, k], minlength=len(order)) for k in range(3)],
+        axis=1,
+    )
+    out = np.empty_like(summed)
+    out[order] = summed / np.maximum(np.linalg.norm(summed, axis=1, keepdims=True), 1e-12)
+    return out.reshape(-1, 3, 3)
 
 
 def closest_point_distances_and_normals(
@@ -169,7 +190,7 @@ def closest_point_distances_and_normals(
 
     For each query point, find the closest point on the *mesh surface* (not on a
     discrete sample of it) via Open3D's ``RaycastingScene``, and the smooth
-    (area-weighted, barycentric-interpolated) unit normal of the surface there.
+    (crease-aware, barycentric-interpolated) unit normal of the surface there.
 
     This is the correct primitive for shape comparison: sampling one mesh and
     matching to the *nearest sample* of the other injects two errors that vanish
@@ -202,7 +223,7 @@ def closest_point_distances_and_normals(
 
     # Barycentric weights of the foot point in its triangle, recomputed from
     # geometry (independent of Open3D's uv ordering) for robustness.
-    vn = vertex_normals(verts, tris)
+    cn = corner_normals(verts, tris)[prim]
     tri_v = tris[prim]
     a = verts[tri_v[:, 0]]
     b = verts[tri_v[:, 1]]
@@ -221,9 +242,7 @@ def closest_point_distances_and_normals(
     ww = np.where(safe, (d00 * d21 - d01 * d20) / np.where(safe, denom, 1.0), 0.0)
     wu = 1.0 - wv - ww
     normals = (
-        wu[:, None] * vn[tri_v[:, 0]]
-        + wv[:, None] * vn[tri_v[:, 1]]
-        + ww[:, None] * vn[tri_v[:, 2]]
+        wu[:, None] * cn[:, 0] + wv[:, None] * cn[:, 1] + ww[:, None] * cn[:, 2]
     )
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
     return dist, normals
@@ -396,18 +415,8 @@ def _area_weighted_sample(
         return points
 
     if smooth_normals:
-        # Area-weighted vertex normals (cross = 2*area * unit facet normal, so
-        # accumulating it per vertex weights by area), then barycentric-blend
-        # them at each sample. Continuous in the triangulation.
-        vertex_normals = np.zeros_like(verts)
-        np.add.at(vertex_normals, tris[:, 0], cross)
-        np.add.at(vertex_normals, tris[:, 1], cross)
-        np.add.at(vertex_normals, tris[:, 2], cross)
-        vn = vertex_normals / np.maximum(
-            np.linalg.norm(vertex_normals, axis=1, keepdims=True), 1e-12,
-        )
-        t = tris[chosen]
-        normals = u[:, None] * vn[t[:, 0]] + v[:, None] * vn[t[:, 1]] + w[:, None] * vn[t[:, 2]]
+        cn = corner_normals(verts, tris)[chosen]
+        normals = u[:, None] * cn[:, 0] + v[:, None] * cn[:, 1] + w[:, None] * cn[:, 2]
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
         return points, normals
 
