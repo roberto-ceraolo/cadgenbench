@@ -86,6 +86,15 @@ scores, gated by validity. See [`docs/metrics.md`](docs/metrics.md) for
 the full specification and [`docs/metrics/`](docs/metrics/) for the
 per-axis details.
 
+## Comparing runs
+
+`cadgenbench compare results/<run_a> results/<run_b>` tests two evaluated runs
+sample by sample and prints the difference with its confidence interval. With one
+run it prints the interval of the aggregate.
+
+`python -m cadgenbench.audit` scores synthetic parts with known defects and fails
+if the metrics rank them wrongly. Run it after touching anything in `eval/`.
+
 ## Reference baseline (optional)
 
 The reference baseline is an iterative agent that writes `build123d`

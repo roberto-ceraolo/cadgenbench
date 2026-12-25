@@ -48,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
     from cadgenbench.eval._cli import add_subparser as add_evaluate
     add_evaluate(subparsers)
 
+    # cadgenbench compare <run_a> [<run_b>]
+    from cadgenbench.eval.compare import add_subparser as add_compare
+    add_compare(subparsers)
+
     # cadgenbench baseline run|package (needs [baseline] extra).
     baseline_p = _register_baseline_subcommand(subparsers)
 
