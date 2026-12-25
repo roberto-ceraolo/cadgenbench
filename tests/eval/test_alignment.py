@@ -366,3 +366,30 @@ class TestAlignPoints:
 
         _assert_proper_rigid_rotation(R)
         assert rmse > 1.0
+
+
+@pytest.mark.parametrize("name", ["plate", "bracket"])
+def test_defect_free_part_realigns_exactly_from_any_pose(name: str, tmp_path: Path) -> None:
+    """A correct part must not lose score for the pose it was submitted in."""
+    from build123d import Location, export_step
+
+    from cadgenbench.audit.__main__ import _random_poses
+    from cadgenbench.audit.parts import PARTS
+    from cadgenbench.common.artifacts import StepArtifacts
+    from cadgenbench.eval.alignment import align_cached_mesh
+
+    part = next(p for p in PARTS if p.name == name).build()
+    gt = tmp_path / "gt.step"
+    export_step(part, str(gt))
+    target = StepArtifacts(gt, is_ground_truth=True)
+    verts = np.asarray(target.mesh().vertices)
+    # Poses 1, 6 and 8 (plate) and 1, 4 and 6 (bracket) used to end 1 to 1.5 mm off.
+    for i, (t, r) in enumerate(_random_poses(8), 1):
+        loc = Location(t, r)
+        cand = tmp_path / f"c{i}.step"
+        export_step(part.moved(loc), str(cand))
+        got = align_cached_mesh(StepArtifacts(cand), target)
+        trsf = loc.wrapped.Transformation()
+        m = np.array([[trsf.Value(a, b) for b in range(1, 5)] for a in range(1, 4)])
+        back = (verts @ m[:, :3].T + m[:, 3]) @ got.rotation.T + got.translation
+        assert np.linalg.norm(back - verts, axis=1).max() < 0.01, f"pose {i}"

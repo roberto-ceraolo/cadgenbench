@@ -32,6 +32,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 from cadgenbench.eval.sampling import (
     _load_occ_shape,
@@ -52,6 +53,13 @@ _TIE_CHAMFER_FRACTION = 0.005
 # distinct symmetric placements. The least-rotation rule must not choose between
 # them: it would favour an unrefined PCA pose that happens to rotate a hair less.
 _SAME_FIT_ROTATION_DEG = 5.0
+
+# Final lock-on: Tukey scales as fractions of the target diagonal, coarse to
+# fine. A redescending loss keeps the largest set of mutually consistent
+# surfaces and ignores the rest, so a misplaced hole pattern is left misplaced
+# instead of dragging the whole part halfway towards itself.
+_LOCK_SCALES = (0.01, 0.005, 0.002, 0.001, 0.0005)
+_LOCK_ITERATIONS = 10
 
 
 @dataclass(frozen=True)
@@ -126,6 +134,8 @@ def align_step(
         icp_tolerance=icp_tolerance,
     )
 
+    R_total, t_total = _lock_to_surface(src_pts, tgt_verts, tgt_tris, R_total, t_total)
+
     # --- Apply transform to BREP and export ---
     _apply_and_export(src_shape, R_total, t_total, output)
 
@@ -175,6 +185,7 @@ def align_cached_mesh(
         selector_source=np.asarray(src_mesh.vertices, dtype=np.float64),
         selector_target=np.asarray(tgt_mesh.vertices, dtype=np.float64),
     )
+    R, t = _lock_to_surface(src_pts, tgt_mesh.vertices, tgt_mesh.triangles, R, t)
     aligned = Mesh(
         vertices=np.asarray(src_mesh.vertices, dtype=np.float64) @ R.T + t,
         triangles=src_mesh.triangles,
@@ -274,6 +285,49 @@ def _refine_alignment_candidates(
     _f1, _chamfer, _angle, R_best, t_best = min(same_fit, key=lambda s: s[1])
     _, point_rmse = _point_distance_rmse(source, target, R_best, t_best)
     return R_best, t_best, point_rmse
+
+
+def _lock_to_surface(
+    points: np.ndarray,
+    verts: np.ndarray,
+    tris: np.ndarray,
+    R: np.ndarray,
+    t: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Refine a nearly correct pose by robust point-to-plane fit to the mesh.
+
+    *points* are area-weighted samples of the source surface. Matching them to
+    the target surface itself, not to samples of it, removes the sampling gap
+    that otherwise bounds ICP accuracy. Directions the geometry leaves free
+    (spin of an axisymmetric part) get no update.
+    """
+    import open3d as o3d
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(np.asarray(verts, dtype=np.float32)),
+        o3d.core.Tensor(np.asarray(tris, dtype=np.uint32)),
+    )
+    diag = float(np.linalg.norm(np.ptp(np.asarray(verts), axis=0)))
+    for scale in _LOCK_SCALES:
+        cutoff = scale * diag
+        for _ in range(_LOCK_ITERATIONS):
+            moved = points @ R.T + t
+            hit = scene.compute_closest_points(o3d.core.Tensor(moved.astype(np.float32)))
+            normals = hit["primitive_normals"].numpy().astype(np.float64)
+            residual = np.einsum("ij,ij->i", moved - hit["points"].numpy(), normals)
+            weight = np.clip(1.0 - (residual / cutoff) ** 2, 0.0, None) ** 2
+            centre = moved.mean(axis=0)
+            # Scale rotations by the diagonal so all six columns are in mm.
+            jac = np.hstack([np.cross((moved - centre) / diag, normals), normals])
+            lhs = (jac * weight[:, None]).T @ jac
+            rhs = -(jac * weight[:, None]).T @ residual
+            step = np.linalg.lstsq(lhs, rhs, rcond=1e-4)[0]
+            spin = Rotation.from_rotvec(step[:3] / diag).as_matrix()
+            R, t = spin @ R, spin @ (t - centre) + centre + step[3:]
+            if np.linalg.norm(step) < 1e-7 * diag:
+                break
+    return _project_to_proper_rotation(R), t
 
 
 def _rotation_angle(R: np.ndarray) -> float:

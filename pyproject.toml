@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cadgenbench"
-version = "0.1.0"
+version = "0.3.0"
 description = "CADGenBench: a benchmark for AI-driven CAD generation"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

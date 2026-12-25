@@ -44,7 +44,9 @@ rigidly align the outputs to the GT before scoring. Alignment is rotation
 poses (identity and the 24 octahedral PCA orientations) with Open3D
 multi-scale point-to-plane ICP, then selects the pose by shape agreement
 (bidirectional F1, capped symmetric Chamfer, RMSE) with a canonical
-tie-break so near-symmetric parts resolve to one deterministic pose.
+tie-break so near-symmetric parts resolve to one deterministic pose. A final
+robust point-to-surface fit locks onto the largest consistent set of surfaces,
+so a misplaced feature is scored where it is instead of pulling the part with it.
 Trusted mesh sidecars are aligned in memory and are not re-tessellated.
 
 ---
